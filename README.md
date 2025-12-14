@@ -395,5 +395,4 @@ No single "winning strategy" because:
 
 This world is not a simulation of physics; it **is physics**. Four simple rules generate unlimited complexity. The player doesn't control a character; they **inhabit a mathematical entity** and experience its constraints and possibilities firsthand.
 
-The beauty lies in the emergence: nothing is programmed explicitly beyond the four laws. Everything else—waves, organisms, intelligence—unfolds inevitably from these foundations.#   C a u s a l _ G r i d  
- 
+The beauty lies in the emergence: nothing is programmed explicitly beyond the four laws. Everything else—waves, organisms, intelligence—unfolds inevitably from these foundations.
