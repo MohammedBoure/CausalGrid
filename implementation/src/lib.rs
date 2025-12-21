@@ -1,4 +1,5 @@
-pub mod grid;
+pub mod gui;
+pub mod universe;
 
 /// A temp type for Colors
 pub struct Color {
