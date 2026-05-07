@@ -43,7 +43,7 @@ def detect_worlds(
     wave_magnitude: np.ndarray,
     control_memory: np.ndarray,
     phase_count: int,
-    min_size: int = 18,
+    min_size: int = 10,
     max_regions: int = 32,
 ) -> list[WorldRegion]:
     """Find coherent or energetic regions born from the chaotic field."""
@@ -55,12 +55,18 @@ def detect_worlds(
     memory_array = np.asarray(control_memory)
     height, width = charge_array.shape
 
-    active_mask = (
-        (capacity_array >= 6.85)
+    energetic_mask = (
+        (capacity_array >= 5.20)
         | (np.abs(charge_array) >= 1.05)
         | (wave_array >= 0.22)
-        | (memory_array >= 0.26)
+        | (memory_array >= 0.20)
     )
+    organized_mask = (
+        (memory_array >= 0.12)
+        | ((memory_array >= 0.06) & (capacity_array >= 6.20))
+        | (wave_array >= 0.35)
+    )
+    active_mask = energetic_mask & organized_mask
     seen = np.zeros((height, width), dtype=np.bool_)
     regions: list[WorldRegion] = []
     next_id = 1
@@ -132,7 +138,7 @@ def _score_region(
     angles = 2.0 * pi * phase_values / phase_count
     phase_order = float(np.hypot(np.mean(np.cos(angles)), np.mean(np.sin(angles))))
     capacity_focus = float(clamp((np.mean(capacity_values) - 4.0) / 5.4, 0.0, 1.0))
-    memory_focus = float(clamp(np.mean(memory_values) * 1.5, 0.0, 1.0))
+    memory_focus = float(clamp(np.mean(memory_values) * 2.0, 0.0, 1.0))
     charge_texture = float(clamp(np.std(charge_values) / 1.4, 0.0, 1.0))
     activity = float(
         clamp(

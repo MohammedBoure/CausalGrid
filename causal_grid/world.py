@@ -44,6 +44,39 @@ class WavePacket:
     bit: int = 1
 
 
+@dataclass(frozen=True)
+class LocalGoal:
+    kind: str
+    title: str
+    progress: float
+    target: str
+    anchor: tuple[int, int] | None = None
+    status: str = "active"
+
+
+@dataclass(frozen=True)
+class WorldEvent:
+    tick: int
+    kind: str
+    title: str
+    detail: str = ""
+    anchor: tuple[int, int] | None = None
+    importance: float = 0.5
+
+
+@dataclass
+class EntityTrack:
+    id: int
+    name: str
+    accent: tuple[int, int, int]
+    first_seen: int
+    last_seen: int
+    last_score: float
+    best_score: float
+    center: tuple[float, float]
+    state: str = "emerging"
+
+
 class World:
     """A finite 2D universe of patterned charges, capacities, and phases."""
 
@@ -57,11 +90,12 @@ class World:
         self.width = width
         self.height = height
         self.phase_count = phase_count
-        self.seed = seed
-        self.world_seed = 0 if seed is None else seed
+        initial_seed = seed if seed is not None else int(np.random.default_rng().integers(0, 2**31 - 1))
+        self.seed = initial_seed
+        self.world_seed = initial_seed
         self.origin_chunk_x = 0
         self.origin_chunk_y = 0
-        self.rng = np.random.default_rng(seed)
+        self.rng = np.random.default_rng(initial_seed)
         self.tick = 0
         self.base_flow_rate = 0.085
         self.capacity_flow_scale = 0.052
@@ -76,6 +110,14 @@ class World:
         self.messages: list[int] = []
         self.worlds: list[WorldRegion] = []
         self.entities: list[Entity] = []
+        self.goals: list[LocalGoal] = []
+        self.event_log: list[WorldEvent] = []
+        self.entity_tracks: dict[int, EntityTrack] = {}
+        self.next_entity_id = 1
+        self._event_keys: dict[str, int] = {}
+        self._last_best_world_score = 0.0
+        self._last_best_entity_score = 0.0
+        self._last_genesis_stage = "chaos"
         self.history_index = 0
         self.target_charge = 0.0
 
@@ -96,6 +138,8 @@ class World:
         self._delta_s = np.zeros(shape, dtype=np.float64)
         self._throughput = np.zeros(shape, dtype=np.float64)
         self._excess = np.zeros(shape, dtype=np.float64)
+        self.flow_x = np.zeros(shape, dtype=np.float64)
+        self.flow_y = np.zeros(shape, dtype=np.float64)
         self._pulse = np.zeros(shape, dtype=np.float64)
         self._wave_real = np.zeros(shape, dtype=np.float64)
         self._wave_imag = np.zeros(shape, dtype=np.float64)
@@ -120,7 +164,7 @@ class World:
         self.chunk_cache: dict[tuple[int, int], dict[str, np.ndarray | float | int | bool]] = {}
         self.max_cached_chunks = 768
 
-        self.reseed(seed)
+        self.reseed(initial_seed)
 
     @property
     def origin_x(self) -> int:
@@ -138,16 +182,20 @@ class World:
         self,
         seed: int | None = None,
         origin_chunk: tuple[int, int] | None = None,
+        clear_cache: bool = True,
     ) -> None:
+        if seed is None and origin_chunk is None:
+            seed = int(np.random.default_rng().integers(0, 2**31 - 1))
         if seed is not None:
             self.seed = seed
             self.world_seed = seed
             self.rng = np.random.default_rng(seed)
-            self.chunk_cache.clear()
+            if clear_cache:
+                self.chunk_cache.clear()
         if origin_chunk is not None:
             self.origin_chunk_x, self.origin_chunk_y = origin_chunk
 
-        if seed is None and origin_chunk is None:
+        if clear_cache and seed is None and origin_chunk is None:
             self.chunk_cache.clear()
 
         region_seed = self._region_seed(self.origin_chunk_x, self.origin_chunk_y)
@@ -159,6 +207,14 @@ class World:
         self.messages.clear()
         self.worlds.clear()
         self.entities.clear()
+        self.goals.clear()
+        self.event_log.clear()
+        self.entity_tracks.clear()
+        self.next_entity_id = 1
+        self._event_keys.clear()
+        self._last_best_world_score = 0.0
+        self._last_best_entity_score = 0.0
+        self._last_genesis_stage = "chaos"
         self.s[:, :] = 0.0
         self.c[:, :] = 0.0
         self.substrate[:, :] = 0.0
@@ -166,6 +222,8 @@ class World:
         self.flow_boost[:, :] = 1.0
         self.phase_kick[:, :] = 0
         self.wave_magnitude[:, :] = 0.0
+        self.flow_x[:, :] = 0.0
+        self.flow_y[:, :] = 0.0
         self.control_memory[:, :] = 0.0
         self.chunk_activity[:, :] = 0.0
         self.active_chunks[:, :] = False
@@ -175,6 +233,13 @@ class World:
         self.sleeping_chunks = self.chunk_rows * self.chunk_cols
 
         self._seed_chaos()
+        self._record_event(
+            "genesis",
+            "Chaotic seed initialized",
+            f"seed {self.world_seed}, origin ({self.origin_x},{self.origin_y})",
+            importance=0.35,
+            key="seed-start",
+        )
         self.target_charge = 0.0
         self._restore_total_charge()
         self.history_s[:, :, :] = self.s
@@ -182,6 +247,51 @@ class World:
         self.history_p[:, :, :] = self.p
         self._refresh_chunks(force=True)
         self.update_structures()
+
+    def use_shared_chunk_cache(
+        self,
+        cache: dict[tuple[int, int], dict[str, np.ndarray | float | int | bool]],
+        max_cached_chunks: int | None = None,
+    ) -> None:
+        self._save_window_chunks()
+        self.chunk_cache = cache
+        if max_cached_chunks is not None:
+            self.max_cached_chunks = max_cached_chunks
+        self._load_window_chunks()
+        self._refresh_chunks(force=True)
+        self.update_structures()
+
+    def save_active_window(self) -> None:
+        self._save_window_chunks()
+
+    def estimated_memory_bytes(self) -> int:
+        arrays = (
+            self.s,
+            self.c,
+            self.p,
+            self.flow_boost,
+            self.phase_kick,
+            self.wave_magnitude,
+            self.control_memory,
+            self.history_s,
+            self.history_c,
+            self.history_p,
+            self.substrate,
+            self.active_cell_mask,
+            self._delta_s,
+            self._throughput,
+            self._excess,
+            self.flow_x,
+            self.flow_y,
+            self._pulse,
+            self._wave_real,
+            self._wave_imag,
+            self.chunk_activity,
+            self.active_chunks,
+            self.simulated_chunks,
+            self.chunk_last_active,
+        )
+        return int(sum(array.nbytes for array in arrays))
 
     def load_region(self, chunk_dx: int = 0, chunk_dy: int = 0) -> None:
         self.shift_window(chunk_dx, chunk_dy)
@@ -200,6 +310,8 @@ class World:
         self.wave_magnitude[:, :] = 0.0
         self._load_window_chunks()
         self.target_charge = self.total_charge()
+        self.flow_x[:, :] = 0.0
+        self.flow_y[:, :] = 0.0
         self._refresh_chunks(force=True)
         self.update_structures()
 
@@ -222,6 +334,7 @@ class World:
         return int(np.count_nonzero(self.simulated_chunks))
 
     def update_structures(self) -> None:
+        previous_entity_ids = {entity.id for entity in self.entities}
         self.worlds = detect_worlds(
             self.s,
             self.c,
@@ -230,14 +343,337 @@ class World:
             self.control_memory,
             self.phase_count,
         )
-        if self.tick < self.genesis_entity_delay:
-            self.entities = []
+        if self.tick < self.genesis_entity_delay or not self.worlds:
+            new_entities: list[Entity] = []
         else:
-            self.entities = detect_entities(self.s, self.c, self.p, self.phase_count)
+            new_entities = detect_entities(self.s, self.c, self.p, self.phase_count, self.control_memory)
+        self.entities = self._assign_entity_identities(new_entities)
         self._stabilize_control_points()
+        self._record_structure_events(previous_entity_ids)
+        self._update_local_goals()
 
     def update_entities(self) -> None:
         self.update_structures()
+
+    def genesis_metrics(self) -> dict[str, float | int | str]:
+        """Compact readout used by the UI and smoke tests."""
+
+        best_world_score = max((region.score for region in self.worlds), default=0.0)
+        best_world_order = max((region.order for region in self.worlds), default=0.0)
+        best_entity_score = max((entity.score for entity in self.entities), default=0.0)
+        best_entity_memory = max((entity.memory for entity in self.entities), default=0.0)
+        max_memory = float(np.max(self.control_memory)) if self.control_memory.size else 0.0
+        mean_memory = float(np.mean(self.control_memory)) if self.control_memory.size else 0.0
+        activity = float(np.mean(self.chunk_activity)) if self.chunk_activity.size else 0.0
+        active_ratio = self.simulated_chunk_count / max(1, self.total_chunks)
+        viability = float(
+            clamp(
+                activity * 0.18
+                + best_world_score * 0.30
+                + best_world_order * 0.12
+                + best_entity_score * 0.26
+                + best_entity_memory * 0.08
+                + max_memory * 0.06,
+                0.0,
+                1.0,
+            )
+        )
+        if any(entity.conscious for entity in self.entities):
+            stage = "conscious"
+        elif self.entities:
+            stage = "entities"
+        elif self.worlds:
+            stage = "formations"
+        elif max_memory >= 0.08 or activity >= 0.10:
+            stage = "recurrence"
+        else:
+            stage = "chaos"
+        return {
+            "stage": stage,
+            "viability": viability,
+            "activity": activity,
+            "active_ratio": active_ratio,
+            "best_world_score": best_world_score,
+            "best_world_order": best_world_order,
+            "best_entity_score": best_entity_score,
+            "best_entity_memory": best_entity_memory,
+            "max_memory": max_memory,
+            "mean_memory": mean_memory,
+            "formations": len(self.worlds),
+            "entities": len(self.entities),
+        }
+
+    def _record_event(
+        self,
+        kind: str,
+        title: str,
+        detail: str = "",
+        anchor: tuple[int, int] | None = None,
+        importance: float = 0.5,
+        key: str | None = None,
+        cooldown: int = 0,
+    ) -> None:
+        if key is not None:
+            last_tick = self._event_keys.get(key)
+            if last_tick is not None and (cooldown <= 0 or self.tick - last_tick < cooldown):
+                return
+            self._event_keys[key] = self.tick
+        self.event_log.append(
+            WorldEvent(
+                tick=self.tick,
+                kind=kind,
+                title=title,
+                detail=detail,
+                anchor=anchor,
+                importance=float(clamp(importance, 0.0, 1.0)),
+            )
+        )
+        if len(self.event_log) > 180:
+            self.event_log = self.event_log[-180:]
+
+    def _assign_entity_identities(self, entities: list[Entity]) -> list[Entity]:
+        if not entities:
+            self._prune_entity_tracks()
+            return []
+
+        open_tracks = {
+            track_id: track
+            for track_id, track in self.entity_tracks.items()
+            if self.tick - track.last_seen <= 192
+        }
+        used_tracks: set[int] = set()
+        for entity in sorted(entities, key=lambda item: item.size, reverse=True):
+            track = self._match_entity_track(entity, open_tracks, used_tracks)
+            if track is None:
+                track = self._new_entity_track(entity)
+                self.entity_tracks[track.id] = track
+            used_tracks.add(track.id)
+
+            trend = entity.score - track.last_score
+            track.last_score = entity.score
+            track.best_score = max(track.best_score, entity.score)
+            track.center = entity.center
+            track.last_seen = self.tick
+            track.state = self._entity_state(entity, trend)
+
+            entity.id = track.id
+            entity.name = track.name
+            entity.accent = track.accent
+            entity.age = max(0, self.tick - track.first_seen)
+            entity.trend = trend
+            entity.best_score = track.best_score
+            entity.state = track.state
+
+        self._prune_entity_tracks()
+        entities.sort(key=lambda item: (item.conscious, item.score, item.size), reverse=True)
+        return entities
+
+    def _match_entity_track(
+        self,
+        entity: Entity,
+        tracks: dict[int, EntityTrack],
+        used_tracks: set[int],
+    ) -> EntityTrack | None:
+        best_track: EntityTrack | None = None
+        best_distance = float("inf")
+        threshold = max(8.0, sqrt(max(1, entity.size)) * 1.9 + 4.0)
+        for track_id, track in tracks.items():
+            if track_id in used_tracks:
+                continue
+            dx = entity.center[0] - track.center[0]
+            dy = entity.center[1] - track.center[1]
+            distance = sqrt(dx * dx + dy * dy)
+            if distance < threshold and distance < best_distance:
+                best_track = track
+                best_distance = distance
+        return best_track
+
+    def _new_entity_track(self, entity: Entity) -> EntityTrack:
+        track_id = self.next_entity_id
+        self.next_entity_id += 1
+        return EntityTrack(
+            id=track_id,
+            name=self._entity_name(track_id),
+            accent=self._entity_accent(track_id),
+            first_seen=self.tick,
+            last_seen=self.tick,
+            last_score=entity.score,
+            best_score=entity.score,
+            center=entity.center,
+            state=self._entity_state(entity, 0.0),
+        )
+
+    def _entity_name(self, track_id: int) -> str:
+        prefixes = (
+            "Aster",
+            "Braid",
+            "Flux",
+            "Halo",
+            "Ion",
+            "Lumen",
+            "Nodal",
+            "Pulse",
+            "Quanta",
+            "Relay",
+            "Vector",
+            "Vireo",
+        )
+        suffixes = ("Arc", "Bloom", "Core", "Drift", "Echo", "Fold", "Knot", "Seed", "Trace", "Wake")
+        index = self._mix_seed(self.world_seed, track_id, self.tick // max(1, self.world_scan_interval), 0xE17A)
+        prefix = prefixes[index % len(prefixes)]
+        suffix = suffixes[(index // len(prefixes)) % len(suffixes)]
+        return f"{prefix}-{suffix}-{track_id:02d}"
+
+    def _entity_accent(self, track_id: int) -> tuple[int, int, int]:
+        palette = (
+            (255, 186, 112),
+            (118, 202, 255),
+            (124, 224, 171),
+            (208, 176, 255),
+            (255, 126, 146),
+            (106, 236, 212),
+            (255, 226, 108),
+            (146, 184, 255),
+            (180, 228, 132),
+            (255, 164, 214),
+        )
+        index = self._mix_seed(self.world_seed, track_id, 0, 0xACC3)
+        return palette[index % len(palette)]
+
+    def _entity_state(self, entity: Entity, trend: float) -> str:
+        if entity.conscious:
+            return "aware"
+        if entity.memory >= 0.62 and len(entity.control_points) >= 3:
+            return "anchored"
+        if trend >= 0.045:
+            return "growing"
+        if trend <= -0.055 or entity.score < 0.42:
+            return "fragile"
+        if entity.coherence >= 0.78 and entity.stability >= 0.70:
+            return "stable"
+        if entity.plasticity >= 0.70:
+            return "adaptive"
+        return "forming"
+
+    def _prune_entity_tracks(self) -> None:
+        stale = [
+            track_id
+            for track_id, track in self.entity_tracks.items()
+            if self.tick - track.last_seen > 512
+        ]
+        for track_id in stale:
+            self.entity_tracks.pop(track_id, None)
+
+    def _record_structure_events(self, previous_entity_ids: set[int]) -> None:
+        metrics = self.genesis_metrics()
+        stage = str(metrics["stage"])
+        if self.tick > 0 and stage != self._last_genesis_stage:
+            self._record_event(
+                "stage",
+                f"Genesis reached {stage}",
+                f"viability {float(metrics['viability']):.2f}",
+                importance=0.48 if stage in ("recurrence", "formations") else 0.72,
+                key=f"stage-{stage}",
+            )
+            self._last_genesis_stage = stage
+
+        if self.worlds:
+            best = max(self.worlds, key=lambda region: region.score)
+            anchor = (int(best.center[0]), int(best.center[1]))
+            if "first-formation" not in self._event_keys:
+                self._record_event(
+                    "formation",
+                    "First formation appeared",
+                    f"{best.kind}, cells {best.size}, order {best.order:.2f}",
+                    anchor=anchor,
+                    importance=0.70,
+                    key="first-formation",
+                )
+            for threshold in (0.45, 0.60, 0.75):
+                if best.score >= threshold and self._last_best_world_score < threshold:
+                    self._record_event(
+                        "formation",
+                        f"Formation score crossed {threshold:.2f}",
+                        f"{best.kind}: order {best.order:.2f}, leak {best.leakage:.2f}",
+                        anchor=anchor,
+                        importance=0.55 + threshold * 0.30,
+                        key=f"formation-score-{threshold:.2f}",
+                    )
+            if best.order >= 0.70 and best.leakage <= 0.24:
+                bucket = (int(best.center[0]) // 6, int(best.center[1]) // 6)
+                self._record_event(
+                    "formation",
+                    "Stable boundary locked",
+                    f"order {best.order:.2f}, leak {best.leakage:.2f}",
+                    anchor=anchor,
+                    importance=0.76,
+                    key=f"stable-formation-{bucket[0]}-{bucket[1]}",
+                    cooldown=240,
+                )
+            self._last_best_world_score = max(self._last_best_world_score, best.score)
+
+        current_entity_ids = {entity.id for entity in self.entities}
+        new_entity_ids = current_entity_ids - previous_entity_ids
+        lost_entity_ids = previous_entity_ids - current_entity_ids
+        for entity in self.entities:
+            anchor = (int(entity.center[0]), int(entity.center[1]))
+            if entity.id in new_entity_ids:
+                self._record_event(
+                    "entity",
+                    f"{entity.name} emerged",
+                    f"{entity.kind}, score {entity.score:.2f}, cells {entity.size}",
+                    anchor=anchor,
+                    importance=0.78,
+                    key=f"entity-born-{entity.id}",
+                )
+            if entity.conscious:
+                self._record_event(
+                    "entity",
+                    f"{entity.name} became aware",
+                    f"S {entity.stability:.2f}, K {entity.coherence:.2f}, M {entity.memory:.2f}",
+                    anchor=anchor,
+                    importance=0.92,
+                    key=f"entity-aware-{entity.id}",
+                )
+            if entity.score >= 0.70 and entity.best_score - entity.trend < 0.70:
+                self._record_event(
+                    "entity",
+                    f"{entity.name} stabilized",
+                    f"state {entity.state}, score {entity.score:.2f}",
+                    anchor=anchor,
+                    importance=0.70,
+                    key=f"entity-stable-{entity.id}",
+                )
+
+        for track_id in sorted(lost_entity_ids):
+            track = self.entity_tracks.get(track_id)
+            if track is None:
+                continue
+            self._record_event(
+                "entity",
+                f"{track.name} faded",
+                f"last state {track.state}, survived {track.last_seen - track.first_seen} ticks",
+                anchor=(int(track.center[0]), int(track.center[1])),
+                importance=0.58,
+                key=f"entity-lost-{track_id}-{self.tick // 96}",
+            )
+
+        if self.entities:
+            best_entity = max(self.entities, key=lambda entity: entity.score)
+            self._last_best_entity_score = max(self._last_best_entity_score, best_entity.score)
+
+        max_memory = float(metrics["max_memory"])
+        for threshold in (0.25, 0.50, 0.75):
+            if max_memory >= threshold:
+                y, x = np.unravel_index(int(np.argmax(self.control_memory)), self.control_memory.shape)
+                self._record_event(
+                    "memory",
+                    f"Memory reached {threshold:.2f}",
+                    f"max memory {max_memory:.2f}",
+                    anchor=(int(x), int(y)),
+                    importance=0.50 + threshold * 0.35,
+                    key=f"memory-{threshold:.2f}",
+                )
 
     def step(self, count: int = 1, autonomy: bool = True) -> None:
         for _ in range(count):
@@ -272,7 +708,83 @@ class World:
                 return region
         return None
 
+    def cell_diagnostics(self, x: int, y: int) -> dict[str, float | int | str]:
+        if not in_bounds(x, y, self.width, self.height):
+            return {"cause": "outside", "risk": 0.0}
+        neighbors = self._neighbor_map[y][x]
+        if neighbors:
+            neighbor_phases = np.array([self.p[ny, nx] % self.phase_count for nx, ny in neighbors])
+            angles = 2.0 * pi * neighbor_phases / self.phase_count
+            phase_coherence = float(np.hypot(np.mean(np.cos(angles)), np.mean(np.sin(angles))))
+            neighbor_capacity = float(np.mean([self.c[ny, nx] for nx, ny in neighbors]))
+        else:
+            phase_coherence = 1.0
+            neighbor_capacity = float(self.c[y, x])
+
+        flow_strength = float(np.hypot(self.flow_x[y, x], self.flow_y[y, x]))
+        capacity_gap = float(self.substrate[y, x] - self.c[y, x])
+        wave = float(self.wave_magnitude[y, x])
+        memory = float(self.control_memory[y, x])
+        charge_abs = float(abs(self.s[y, x]))
+        cause = "quiet substrate"
+        risk = 0.10
+        if wave >= 0.25:
+            cause = "wave interference"
+            risk = min(1.0, 0.25 + wave * 0.55)
+        elif flow_strength >= 0.018:
+            cause = "dominant charge flow"
+            risk = min(1.0, 0.22 + flow_strength * 8.0)
+        elif phase_coherence <= 0.42:
+            cause = "phase mismatch"
+            risk = 0.62
+        elif capacity_gap >= 1.4 or self.c[y, x] <= 1.5:
+            cause = "low capacity"
+            risk = 0.48
+        elif memory >= 0.35:
+            cause = "recurring attractor"
+            risk = 0.22
+        elif charge_abs >= 0.85:
+            cause = "charge imbalance"
+            risk = min(1.0, 0.30 + charge_abs * 0.18)
+
+        return {
+            "x": x,
+            "y": y,
+            "s": float(self.s[y, x]),
+            "c": float(self.c[y, x]),
+            "p": int(self.p[y, x] % self.phase_count),
+            "substrate": float(self.substrate[y, x]),
+            "memory": memory,
+            "wave": wave,
+            "throughput": float(self._throughput[y, x]),
+            "flow_x": float(self.flow_x[y, x]),
+            "flow_y": float(self.flow_y[y, x]),
+            "flow_strength": flow_strength,
+            "phase_coherence": phase_coherence,
+            "neighbor_capacity": neighbor_capacity,
+            "capacity_gap": capacity_gap,
+            "cause": cause,
+            "risk": risk,
+        }
+
     def _refresh_chunks(self, force: bool = False) -> None:
+        cell_activity = (
+            np.abs(self.s) * 0.22
+            + np.maximum(0.0, self.c - self.substrate) * 0.18
+            + self.wave_magnitude * 0.62
+            + self.control_memory * 0.54
+            + np.maximum(0.0, self.substrate - 1.8) * 0.10
+            + np.maximum(0.0, self.c - 6.2) * 0.08
+        )
+        cell_active = (
+            (self.substrate >= 2.55)
+            | (self.c >= 5.85)
+            | (np.abs(self.s) >= 0.92)
+            | (self.wave_magnitude >= 0.12)
+            | (self.control_memory >= 0.045)
+            | (cell_activity >= 0.24)
+        )
+        cell_active = self._expand_cell_mask(cell_active, passes=2)
         active = np.zeros_like(self.active_chunks)
         for cy in range(self.chunk_rows):
             y0 = cy * self.chunk_size
@@ -288,16 +800,13 @@ class World:
                 waves = self.wave_magnitude[region]
                 substrate_mean = float(np.mean(substrate))
                 excess_capacity = float(np.mean(np.maximum(0.0, capacity - substrate)))
-                activity = (
-                    float(np.max(np.abs(charge))) * 0.22
-                    + excess_capacity * 0.18
-                    + float(np.max(waves)) * 0.62
-                    + float(np.mean(memory)) * 0.42
-                    + max(0.0, substrate_mean - 1.8) * 0.10
-                    + max(0.0, float(np.max(capacity)) - 6.4) * 0.05
-                )
+                activity = float(np.max(cell_activity[region]))
+                activity += float(np.mean(cell_activity[region])) * 0.25
+                activity += excess_capacity * 0.05
+                activity += float(np.max(waves)) * 0.20
+                activity += float(np.mean(memory)) * 0.12
                 self.chunk_activity[cy, cx] = activity
-                if substrate_mean >= 2.65 or activity >= 0.22:
+                if np.any(cell_active[region]) or substrate_mean >= 2.75 or activity >= 0.22:
                     active[cy, cx] = True
 
         for wave in self.waves:
@@ -315,14 +824,16 @@ class World:
 
         self.active_chunks[:, :] = active
         self.simulated_chunks[:, :] = simulated
-        self.active_cell_mask[:, :] = False
-        for cy, cx in zip(*np.nonzero(simulated)):
-            y0 = cy * self.chunk_size
-            y1 = min(self.height, y0 + self.chunk_size)
-            x0 = cx * self.chunk_size
-            x1 = min(self.width, x0 + self.chunk_size)
-            self.active_cell_mask[y0:y1, x0:x1] = True
+        self.active_cell_mask[:, :] = cell_active
         self.sleeping_chunks = self.total_chunks - int(np.count_nonzero(simulated))
+
+    def _expand_cell_mask(self, mask: np.ndarray, passes: int = 1) -> np.ndarray:
+        expanded = mask.copy()
+        for _ in range(max(0, passes)):
+            previous = expanded.copy()
+            for source, target in self._moore_slices:
+                expanded[target] |= previous[source]
+        return expanded
 
     def _mark_chunk(self, chunk_mask: np.ndarray, x: int, y: int) -> None:
         if not in_bounds(x, y, self.width, self.height):
@@ -351,8 +862,29 @@ class World:
             for cx in range(x0, x1):
                 sx0 = cx * self.chunk_size
                 sx1 = min(self.width, sx0 + self.chunk_size)
-                self.active_cell_mask[sy0:sy1, sx0:sx1] = True
+                self.active_cell_mask[sy0:sy1, sx0:sx1] |= self._local_wake_mask(
+                    sx0,
+                    sx1,
+                    sy0,
+                    sy1,
+                    x,
+                    y,
+                    radius + 3,
+                )
         self.sleeping_chunks = self.total_chunks - int(np.count_nonzero(self.simulated_chunks))
+
+    def _local_wake_mask(
+        self,
+        x0: int,
+        x1: int,
+        y0: int,
+        y1: int,
+        x: int,
+        y: int,
+        radius: int,
+    ) -> np.ndarray:
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        return (xx - x) ** 2 + (yy - y) ** 2 <= max(1, radius) ** 2
 
     def _save_window_chunks(self) -> None:
         for cy in range(self.chunk_rows):
@@ -376,6 +908,7 @@ class World:
                     "active_chunk": bool(self.active_chunks[cy, cx]),
                     "simulated_chunk": bool(self.simulated_chunks[cy, cx]),
                     "chunk_last_active": int(self.chunk_last_active[cy, cx]),
+                    "saved_tick": int(self.tick),
                 }
         self._trim_chunk_cache()
 
@@ -386,6 +919,8 @@ class World:
         self.flow_boost[:, :] = 1.0
         self.phase_kick[:, :] = 0
         self.wave_magnitude[:, :] = 0.0
+        self.flow_x[:, :] = 0.0
+        self.flow_y[:, :] = 0.0
         self.control_memory[:, :] = 0.0
         self.substrate[:, :] = 0.0
         self.history_s[:, :, :] = 0.0
@@ -428,6 +963,9 @@ class World:
         self.active_chunks[cy, cx] = bool(cached["active_chunk"])
         self.simulated_chunks[cy, cx] = bool(cached["simulated_chunk"])
         self.chunk_last_active[cy, cx] = int(cached["chunk_last_active"])
+        saved_tick = int(cached.get("saved_tick", self.tick))  # type: ignore[attr-defined]
+        elapsed = max(0, self.tick - saved_tick)
+        self._ambient_evolve_region(y0, y1, x0, x1, elapsed, preserve_existing=True)
 
     def _trim_chunk_cache(self) -> None:
         overflow = len(self.chunk_cache) - self.max_cached_chunks
@@ -498,12 +1036,75 @@ class World:
     def apply_direct_push(self, entity: Entity | None, dx: int, dy: int) -> None:
         if entity is None or not entity.cells or (dx == 0 and dy == 0):
             return
+        dx = int(np.sign(dx))
+        dy = int(np.sign(dy))
+        if dx == 0 and dy == 0:
+            return
         cx, cy = entity.center
-        front = max(entity.cells, key=lambda cell: (cell[0] - cx) * dx + (cell[1] - cy) * dy)
-        back = min(entity.cells, key=lambda cell: (cell[0] - cx) * dx + (cell[1] - cy) * dy)
+        projection = lambda cell: (cell[0] - cx) * dx + (cell[1] - cy) * dy
+        front = max(entity.cells, key=projection)
+        back = min(entity.cells, key=projection)
         self.transfer_charge(back[0], back[1], front[0], front[1], 0.72)
         self._nudge_cell(front[0], front[1], phase_delta=1, capacity_delta=0.45)
         self._nudge_cell(back[0], back[1], phase_delta=-1, capacity_delta=0.2)
+        self._wake_cell(int(round(cx)), int(round(cy)), radius=4)
+
+        cell_set = entity.cell_set
+        ranked_front = sorted(entity.cells, key=projection, reverse=True)
+        ranked_back = sorted(entity.cells, key=projection)
+        front_edges = [
+            cell
+            for cell in ranked_front
+            if in_bounds(cell[0] + dx, cell[1] + dy, self.width, self.height)
+            and (cell[0] + dx, cell[1] + dy) not in cell_set
+        ]
+        if not front_edges:
+            front_edges = [front]
+        moved_cells = 0
+        max_edges = max(3, min(10, len(entity.cells) // 3 + 2))
+        for index, (fx, fy) in enumerate(front_edges[:max_edges]):
+            tx = fx + dx
+            ty = fy + dy
+            if not in_bounds(tx, ty, self.width, self.height):
+                continue
+            bx, by = ranked_back[index % len(ranked_back)]
+            charge_shift = clamp(float(self.s[by, bx]) * 0.24, -0.55, 0.55)
+            if abs(charge_shift) < 0.08:
+                charge_shift = 0.12 if self.s[fy, fx] >= 0.0 else -0.12
+            self.s[by, bx] -= charge_shift
+            self.s[ty, tx] += charge_shift
+
+            capacity_room = MAX_CAPACITY - float(self.c[ty, tx])
+            capacity_available = max(0.0, float(self.c[by, bx]) - MIN_CAPACITY)
+            capacity_shift = min(0.72, capacity_room, capacity_available * 0.20 + 0.12)
+            if capacity_shift > 0.0:
+                self.c[by, bx] = max(MIN_CAPACITY, self.c[by, bx] - capacity_shift * 0.55)
+                self.c[ty, tx] = min(MAX_CAPACITY, self.c[ty, tx] + capacity_shift)
+
+            memory_shift = min(
+                0.22,
+                float(self.control_memory[by, bx]) * 0.16 + float(self.control_memory[fy, fx]) * 0.10,
+            )
+            self.control_memory[ty, tx] = min(1.0, max(float(self.control_memory[ty, tx]), memory_shift))
+            self.control_memory[by, bx] *= 0.96
+            self.p[ty, tx] = self.p[fy, fx]
+            self.phase_kick[ty, tx] += 1
+            self.flow_boost[ty, tx] = min(2.7, self.flow_boost[ty, tx] + 0.62)
+            self.flow_boost[by, bx] = min(2.0, self.flow_boost[by, bx] + 0.18)
+            moved_cells += 1
+
+        if moved_cells:
+            self.queue_signal(front[0], front[1], "redirect", 0.85, delay=1, direction=(dx, dy))
+            self.emit_wave(front[0], front[1], 0.58, direction=(dx, dy))
+            self._record_event(
+                "intervention",
+                "Entity pushed",
+                f"{entity.name or f'entity #{entity.id}'} direction ({dx},{dy}), edge cells {moved_cells}",
+                anchor=(front[0], front[1]),
+                importance=0.46,
+                key=f"entity-push-{entity.id}",
+                cooldown=24,
+            )
 
     def rotate_entity_phase(self, entity: Entity | None, amount: int) -> None:
         if entity is None:
@@ -526,12 +1127,22 @@ class World:
     def decelerate_control_point(self, x: int, y: int, strength: float = 0.8, delay: int = 2) -> None:
         self.queue_signal(x, y, "decelerate", strength, delay=delay)
 
-    def apply_motivation(self, entity: Entity | None, motivation: str) -> None:
+    def apply_motivation(self, entity: Entity | None, motivation: str, record_event: bool = True) -> None:
         if entity is None:
             return
         points = self._control_coordinates(entity)
 
         motivation = motivation.upper()
+        if record_event:
+            self._record_event(
+                "intervention",
+                f"{motivation.title()} applied",
+                f"target {entity.name or f'entity #{entity.id}'}",
+                anchor=(int(entity.center[0]), int(entity.center[1])),
+                importance=0.42,
+                key=f"user-motivation-{entity.id}-{motivation}",
+                cooldown=48,
+            )
         if motivation == "GROWTH":
             for index, (x, y) in enumerate(points[:4]):
                 self.queue_signal(x, y, "accelerate", 0.9, delay=2 + index)
@@ -627,12 +1238,9 @@ class World:
 
     def _seed_chaos(self) -> None:
         self._load_window_chunks()
-        seed_memory = np.where(
-            self.c >= 7.85,
-            self.rng.uniform(0.02, 0.12, self.c.shape),
-            0.0,
-        )
-        self.control_memory[:, :] = np.maximum(self.control_memory, seed_memory)
+        self.control_memory[:, :] = 0.0
+        self.flow_boost[:, :] = 1.0
+        self.phase_kick[:, :] = 0
         self.substrate[:, :] = np.clip(self.substrate, MIN_CAPACITY, MAX_CAPACITY)
         self.c[:, :] = np.clip(self.c, MIN_CAPACITY, MAX_CAPACITY)
 
@@ -653,6 +1261,7 @@ class World:
         self.c[region] = capacity
         self.s[region] = charge
         self.p[region] = phase
+        self._ambient_evolve_region(y0, y1, x0, x1, self.tick, preserve_existing=False)
 
         self.history_s[:, y0:y1, x0:x1] = self.s[region]
         self.history_c[:, y0:y1, x0:x1] = self.c[region]
@@ -671,62 +1280,159 @@ class World:
         energy = self._value_noise(gx, gy, 45.0, 0xE771)
         fold = self._value_noise(gx, gy, 31.0, 0xF01D)
         grain = self._value_noise(gx, gy, 11.0, 0xF11E)
+        dust = self._value_noise(gx, gy, 5.0, 0xD057)
         micro = self._hash01(gx.astype(np.int64), gy.astype(np.int64), 0xC311)
 
-        void = 1.0 - self._smoothstep(0.25, 0.48, continent + basin * 0.18)
-        reef = self._smoothstep(0.46, 0.72, continent) * (1.0 - void)
-        storm = self._smoothstep(0.72, 0.92, energy) * (1.0 - void * 0.65)
-        crystal = self._smoothstep(0.62, 0.84, basin) * (1.0 - void) * (1.0 - storm * 0.45)
-        ridge_noise = self._value_noise(gx, gy, 23.0, 0xD1D6E)
+        void = 1.0 - self._smoothstep(0.26, 0.55, continent * 0.82 + basin * 0.22)
+        latent = self._smoothstep(0.50, 0.82, continent * 0.45 + basin * 0.35 + energy * 0.20)
+        storm = self._smoothstep(0.74, 0.94, energy) * (1.0 - void * 0.55)
+        ridge_noise = self._value_noise(gx + fold * 9.0, gy - fold * 9.0, 21.0, 0xD1D6E)
         ridge = 1.0 - np.abs(2.0 * ridge_noise - 1.0)
-        fault_noise = self._value_noise(gx + fold * 18.0, gy - fold * 18.0, 19.0, 0xFA117)
-        fault = self._smoothstep(0.83, 0.97, 1.0 - np.abs(2.0 * fault_noise - 1.0))
-        vein = self._smoothstep(0.82, 0.96, ridge) * (reef * 0.7 + crystal * 0.9 + storm * 0.35)
-        pocket = self._smoothstep(0.76, 0.94, self._value_noise(gx, gy, 13.0, 0x9A5E)) * (1.0 - void)
+        spark = self._smoothstep(0.945, 0.998, micro) * (1.0 - void * 0.35)
 
-        wave_a = np.sin(gx * 0.071 + gy * 0.047 + continent * 3.2)
-        wave_b = np.cos(gx * 0.023 - gy * 0.083 + basin * 4.7)
-        wave_c = np.sin((gx - gy) * 0.117 + fold * 6.1)
-        texture = (wave_a + wave_b) * 0.34 + wave_c * 0.22 + (grain - 0.5) * 0.55
-        substrate = (
-            0.16
-            + continent * 0.68
-            + reef * 1.65
-            + crystal * 2.05
-            + storm * 2.55
-            + vein * 2.65
-            + fault * 1.95
-            + pocket * 1.15
-            + texture
-        )
-        substrate *= 1.0 - void * 0.72
-        lattice = (((gx.astype(np.int64) + gy.astype(np.int64)) % 7) == 0).astype(np.float64)
-        substrate += lattice * crystal * 1.35
-        substrate = np.clip(substrate, MIN_CAPACITY, MAX_CAPACITY)
-        capacity_noise = (self._value_noise(gx, gy, 6.0, 0xCA9A) - 0.5) * (0.22 + storm * 0.58)
-        capacity = np.clip(
-            substrate + capacity_noise + fault * 0.35 + pocket * 0.28,
-            MIN_CAPACITY,
-            MAX_CAPACITY,
-        )
-        charge_scale = 0.015 + reef * 0.05 + storm * 0.14 + vein * 0.04
-        charge_texture = self._value_noise(gx, gy, 5.0, 0x5A6E) - 0.5
-        charge = charge_texture * charge_scale + (micro - 0.5) * charge_scale * 0.55
-        phase_field = (
-            np.floor(self._value_noise(gx, gy, 34.0, 0xFA53) * self.phase_count)
-            + np.floor(ridge * 2.0)
-            + np.floor(fault * 3.0)
-            + np.floor(storm * self.phase_count * micro)
+        wave_a = np.sin(gx * 0.31 + gy * 0.17 + continent * 5.1)
+        wave_b = np.cos(gx * 0.19 - gy * 0.29 + basin * 4.3)
+        jitter = (grain - 0.5) * 1.1 + (dust - 0.5) * 0.9 + (micro - 0.5) * 0.8
+        substrate = 0.20 + latent * 2.15 + ridge * 0.62 + storm * 0.52 + jitter * 0.34
+        substrate *= 1.0 - void * 0.82
+        substrate = np.clip(substrate, MIN_CAPACITY, 5.85)
+
+        capacity_noise = (micro - 0.5) * 3.7 + (dust - 0.5) * 1.25 + (wave_a + wave_b) * 0.26
+        capacity = substrate + capacity_noise + spark * 1.55
+        capacity = np.clip(capacity, MIN_CAPACITY, 6.65)
+
+        charge_scale = 0.78 + latent * 0.70 + storm * 0.85 + spark * 0.65
+        charge_texture = self._hash01(gx.astype(np.int64), gy.astype(np.int64), 0x5A6E) - 0.5
+        charge = charge_texture * charge_scale * 2.0 + (dust - 0.5) * charge_scale * 0.62
+        phase_field = np.floor(
+            self._hash01(gx.astype(np.int64), gy.astype(np.int64), 0xFA53) * self.phase_count
         ).astype(np.int16)
+        phase_field += np.floor((grain > 0.72).astype(np.float64) * micro * 3.0).astype(np.int16)
         phase = phase_field % self.phase_count
         if include_features:
-            self._apply_global_features_to_fields(gx, gy, substrate, capacity, charge, phase)
+            latent_burst = self._smoothstep(0.988, 0.9995, self._hash01(gx.astype(np.int64), gy.astype(np.int64), 0xB012))
+            polarity = np.where(self._hash01(gx.astype(np.int64), gy.astype(np.int64), 0xB013) >= 0.5, 1.0, -1.0)
+            capacity[:, :] = np.clip(capacity + latent_burst * 0.75, MIN_CAPACITY, 6.85)
+            charge[:, :] += polarity * latent_burst * 0.55
+            phase[:, :] = np.where(latent_burst > 0.0, (phase + (polarity > 0).astype(np.int16)) % self.phase_count, phase)
         return (
             np.clip(substrate, MIN_CAPACITY, MAX_CAPACITY),
             np.clip(capacity, MIN_CAPACITY, MAX_CAPACITY),
             charge,
             phase.astype(np.int16) % self.phase_count,
         )
+
+    def sample_ambient_fields(
+        self,
+        gx: np.ndarray,
+        gy: np.ndarray,
+        elapsed_ticks: int | float,
+        include_features: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        substrate, capacity, charge, phase = self.sample_global_fields(gx, gy, include_features)
+        capacity, charge, phase, memory = self._ambient_fields_from_base(
+            gx,
+            gy,
+            substrate,
+            capacity,
+            charge,
+            phase,
+            elapsed_ticks,
+        )
+        return substrate, capacity, charge, phase, memory
+
+    def _ambient_evolve_region(
+        self,
+        y0: int,
+        y1: int,
+        x0: int,
+        x1: int,
+        elapsed_ticks: int | float,
+        preserve_existing: bool,
+    ) -> None:
+        if elapsed_ticks <= 0:
+            return
+        h = y1 - y0
+        w = x1 - x0
+        yy, xx = np.mgrid[0:h, 0:w]
+        gx = self.origin_x + x0 + xx
+        gy = self.origin_y + y0 + yy
+        region = (slice(y0, y1), slice(x0, x1))
+        substrate = self.substrate[region]
+        capacity, charge, phase, memory = self._ambient_fields_from_base(
+            gx,
+            gy,
+            substrate,
+            self.c[region],
+            self.s[region],
+            self.p[region],
+            self.tick,
+        )
+        if preserve_existing:
+            mix = clamp(np.log1p(float(elapsed_ticks)) / np.log1p(768.0), 0.0, 0.58)
+            old_memory = self.control_memory[region] * max(0.0, 1.0 - 0.00075 * float(elapsed_ticks))
+            merged_memory = np.maximum(old_memory, memory * mix)
+            self.control_memory[region] = np.clip(merged_memory, 0.0, 1.0)
+            self.c[region] = np.clip(
+                self.c[region] * (1.0 - mix) + np.maximum(self.c[region], capacity) * mix,
+                MIN_CAPACITY,
+                MAX_CAPACITY,
+            )
+            self.s[region] = self.s[region] * (1.0 - mix * 0.36) + charge * (mix * 0.36)
+            self.p[region] = np.where(memory > old_memory, phase, self.p[region])
+        else:
+            self.control_memory[region] = np.maximum(self.control_memory[region], memory)
+            self.c[region] = capacity
+            self.s[region] = charge
+            self.p[region] = phase
+        self.flow_boost[region] = np.maximum(self.flow_boost[region], 1.0 + self.control_memory[region] * 0.75)
+        local_charge = float(np.mean(self.s[region]))
+        self.s[region] -= local_charge * 0.35
+        self.history_s[:, y0:y1, x0:x1] = self.s[region]
+        self.history_c[:, y0:y1, x0:x1] = self.c[region]
+        self.history_p[:, y0:y1, x0:x1] = self.p[region]
+
+    def _ambient_fields_from_base(
+        self,
+        gx: np.ndarray,
+        gy: np.ndarray,
+        substrate: np.ndarray,
+        capacity: np.ndarray,
+        charge: np.ndarray,
+        phase: np.ndarray,
+        elapsed_ticks: int | float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        elapsed = max(0.0, float(elapsed_ticks))
+        if elapsed <= 0.0:
+            return capacity, charge, phase.astype(np.int16) % self.phase_count, np.zeros_like(capacity)
+
+        age = min(elapsed, 4096.0)
+        age01 = clamp(np.log1p(age) / np.log1p(1024.0), 0.0, 1.0)
+        slow = self._value_noise(gx + age * 0.019, gy - age * 0.013, 25.0, 0xA6ED)
+        braid = self._value_noise(gx - age * 0.007, gy + age * 0.021, 11.0, 0xB9A1D)
+        pulse = self._hash01(
+            np.floor(gx / 7.0).astype(np.int64) + int(age // 96),
+            np.floor(gy / 7.0).astype(np.int64) - int(age // 128),
+            0xE0A7,
+        )
+        support = self._smoothstep(0.35, 2.20, substrate) * (
+            0.35 + 0.65 * self._smoothstep(0.20, 4.60, capacity)
+        )
+        recurrence = self._smoothstep(0.56, 0.88, slow * 0.52 + braid * 0.34 + pulse * 0.14)
+        event = self._smoothstep(0.985, 0.999, pulse) * support
+        memory = np.clip((recurrence * 0.84 + event * 0.34) * support * age01 * 1.35, 0.0, 1.0)
+        target_capacity = np.clip(substrate + memory * 3.65 + event * 1.85, MIN_CAPACITY, MAX_CAPACITY)
+        aged_capacity = np.clip(
+            capacity * (1.0 - 0.32 * age01) + np.maximum(capacity, target_capacity) * (0.32 * age01),
+            MIN_CAPACITY,
+            MAX_CAPACITY,
+        )
+        polarity = np.where(braid >= 0.5, 1.0, -1.0)
+        aged_charge = charge * (1.0 - 0.18 * age01) + polarity * (memory * 0.46 + event * 0.82)
+        aged_charge = aged_charge - float(np.mean(aged_charge - charge))
+        phase_shift = np.floor((memory * 5.0 + event * 3.0 + age01 * 2.0) % self.phase_count).astype(np.int16)
+        aged_phase = (phase.astype(np.int16) + phase_shift) % self.phase_count
+        return aged_capacity, aged_charge, aged_phase, memory
 
     def _apply_global_features_to_fields(
         self,
@@ -913,6 +1619,8 @@ class World:
         self._delta_s.fill(0.0)
         self._throughput.fill(0.0)
         self._excess.fill(0.0)
+        self.flow_x.fill(0.0)
+        self.flow_y.fill(0.0)
 
         regions = self._active_update_regions()
         if not regions:
@@ -952,6 +1660,11 @@ class World:
 
             self._delta_s[source] += actual_flow
             self._delta_s[target] -= actual_flow
+            flow_to_target = -actual_flow
+            self.flow_x[source] += dx * flow_to_target
+            self.flow_y[source] += dy * flow_to_target
+            self.flow_x[target] += dx * flow_to_target
+            self.flow_y[target] += dy * flow_to_target
             flow_abs = np.abs(actual_flow)
             self._throughput[source] += flow_abs
             self._throughput[target] += flow_abs
@@ -964,15 +1677,15 @@ class World:
         next_s = self.s[region] + self._delta_s[region]
         capacity_home = np.clip(
             self.substrate[region]
-            + np.minimum(1.8, self.control_memory[region] * 2.8)
+            + np.minimum(3.6, self.control_memory[region] * 4.1)
             + np.minimum(0.75, self.wave_magnitude[region] * 0.35),
             MIN_CAPACITY,
             MAX_CAPACITY,
         )
         active = self.active_cell_mask[region]
-        relax = np.where(active, 0.018, 0.002)
-        stress = 0.018 * self._throughput[region]
-        stimulation = np.minimum(0.075, 0.10 * self._throughput[region])
+        relax = np.where(active, 0.020, 0.002)
+        stress = 0.012 * self._throughput[region]
+        stimulation = np.minimum(0.105, 0.18 * self._throughput[region])
         next_c = np.clip(
             self.c[region] + (capacity_home - self.c[region]) * relax - stress + stimulation,
             MIN_CAPACITY,
@@ -1098,10 +1811,15 @@ class World:
             diff = np.abs(self.p[source] - self.p[target]) % self.phase_count
             sync[source] += ((diff == 0) | (diff == 1) | (diff == self.phase_count - 1)).astype(np.int16)
 
-        support = self.active_cell_mask & (self.substrate >= 1.75)
+        support = self.active_cell_mask & (self.substrate >= 0.95)
         additions = np.where(
-            support & (self.c > 6.25) & (sync >= 4),
-            0.012 * (sync.astype(np.float64) - 3.0),
+            support & (self.c > 4.9) & (sync >= 4),
+            0.010 * (sync.astype(np.float64) - 3.0) + self.control_memory * 0.014,
+            0.0,
+        )
+        additions += np.where(
+            support & (self.control_memory >= 0.08) & (sync >= 2),
+            0.006 + self.control_memory * 0.018,
             0.0,
         )
 
@@ -1109,12 +1827,12 @@ class World:
             source_growth = (
                 self.active_cell_mask[source]
                 & self.active_cell_mask[target]
-                & (self.substrate[target] >= 1.4)
-                & (self.s[source] > 1.0)
-                & (self.c[source] > 7.0)
+                & (self.substrate[target] >= 0.85)
+                & (self.s[source] > 0.85)
+                & (self.c[source] > 5.8)
                 & (self.c[target] < 7.0)
             )
-            push = np.minimum(0.035, np.maximum(0.0, (self.s[source] - 1.0) * 0.012))
+            push = np.minimum(0.032, np.maximum(0.0, (self.s[source] - 0.85) * 0.010))
             additions[target] += np.where(source_growth, push, 0.0)
 
         active = additions > 0.0
@@ -1122,52 +1840,80 @@ class World:
         self.flow_boost[:, :] = np.where(active, np.minimum(1.8, self.flow_boost + additions * 1.5), self.flow_boost)
         attractor = (
             self.active_cell_mask
-            & (self.substrate >= 2.2)
-            & (self.c >= np.maximum(5.8, self.substrate * 0.92))
+            & (self.substrate >= 1.15)
+            & (self.c >= np.maximum(4.8, self.substrate * 0.90))
             & (sync >= 3)
         )
-        homeward = np.minimum(MAX_CAPACITY, self.substrate + self.control_memory * 1.8)
-        self.c[:, :] = np.where(attractor, self.c * 0.992 + homeward * 0.008, self.c)
-        self.flow_boost[:, :] = np.where(attractor, np.minimum(2.0, self.flow_boost + 0.006), self.flow_boost)
+        homeward = np.minimum(MAX_CAPACITY, self.substrate + self.control_memory * 3.2)
+        self.c[:, :] = np.where(attractor, self.c * 0.988 + homeward * 0.012, self.c)
+        self.flow_boost[:, :] = np.where(attractor, np.minimum(2.0, self.flow_boost + 0.008), self.flow_boost)
         self.c[self.c <= 0.02] = 0.0
 
     def _memory_adaptation(self) -> None:
         oldest = (self.history_index + 1) % 4
         charge_trend = self.s - self.history_s[oldest]
+        capacity_trend = self.c - self.history_c[oldest]
         active = self.active_cell_mask
-        recurring_phase = (self.p == self.history_p[oldest]) & active
+        recurring_charge = np.abs(charge_trend) <= (0.09 + np.abs(self.s) * 0.035)
+        recurring_capacity = np.abs(capacity_trend) <= 0.14
+        recurring_phase = self.p == self.history_p[oldest]
+        recurrence_score = (
+            recurring_charge.astype(np.int16)
+            + recurring_capacity.astype(np.int16)
+            + recurring_phase.astype(np.int16)
+            + (self._throughput > 0.005).astype(np.int16)
+        )
         self.flow_boost[:, :] = np.where(
-            recurring_phase & (self.c > 7.0),
-            np.minimum(2.0, self.flow_boost + 0.018),
+            active & (recurrence_score >= 3) & (self.c > 4.8),
+            np.minimum(2.0, self.flow_boost + 0.014 + self.control_memory * 0.006),
             self.flow_boost,
         )
-        erratic = active & (np.abs(charge_trend) > 0.42) & (self.c > 4.0)
-        self.c[:, :] = np.where(erratic, np.maximum(0.0, self.c - 0.018), self.c)
+        erratic = active & (recurrence_score <= 1) & (np.abs(charge_trend) > 0.42) & (self.c > 4.0)
+        self.c[:, :] = np.where(erratic, np.maximum(0.0, self.c - 0.014), self.c)
 
     def _update_control_memory(self) -> None:
         active = self.active_cell_mask
-        recurring_phase = (self.p == self.history_p[(self.history_index + 1) % 4]) & active
+        oldest = (self.history_index + 1) % 4
+        recurring_charge = np.abs(self.s - self.history_s[oldest]) <= (0.10 + np.abs(self.s) * 0.04)
+        recurring_capacity = np.abs(self.c - self.history_c[oldest]) <= 0.16
+        recurring_phase = self.p == self.history_p[oldest]
+        recurrence_score = (
+            recurring_charge.astype(np.int16)
+            + recurring_capacity.astype(np.int16)
+            + recurring_phase.astype(np.int16)
+            + (self._throughput >= 0.004).astype(np.int16)
+        )
         candidate = (
             active
-            & (self.substrate >= 1.8)
-            & (self.c >= 7.55)
-            & (self.flow_boost >= 1.02)
-            & (recurring_phase | (self.c >= 8.05))
+            & (self.substrate >= 0.75)
+            & (self.c >= 4.7)
+            & (self.flow_boost >= 1.005)
+            & (recurrence_score >= 2)
+            & ((self._throughput >= 0.004) | (self.c >= 5.55))
         )
         lawful_anchor = (
             active
-            & (self.substrate >= 2.45)
-            & (self.c >= self.substrate * 0.94)
-            & (self.flow_boost >= 1.01)
-            & (recurring_phase | (self.substrate >= 5.6))
+            & (self.substrate >= 1.10)
+            & (self.c >= self.substrate * 0.88)
+            & (self.flow_boost >= 1.004)
+            & (recurrence_score >= 3)
         )
-        reinforced = np.where(candidate, 0.026 + np.maximum(0.0, self.c - 7.55) * 0.006, 0.0)
-        reinforced += np.where(lawful_anchor, 0.005 + np.minimum(0.010, self.substrate * 0.0015), 0.0)
-        penalty = np.where(active & (self.c < 6.35), 0.010, 0.0)
-        self.control_memory[:, :] = np.clip(
-            self.control_memory * self.control_memory_decay + reinforced - penalty,
+        reinforced = np.where(candidate, 0.014 + np.maximum(0.0, self.c - 4.7) * 0.005, 0.0)
+        reinforced += np.where(lawful_anchor, 0.008 + np.minimum(0.014, self.substrate * 0.0024), 0.0)
+        penalty = np.where(active & ((recurrence_score <= 1) | (self.c < 2.7)), 0.005, 0.0)
+        updated_memory = np.clip(
+            self.control_memory * 0.9985 + reinforced - penalty,
             0.0,
             1.0,
+        )
+        memory_spread = np.zeros_like(updated_memory)
+        for source, target in self._moore_slices:
+            memory_spread[target] = np.maximum(memory_spread[target], updated_memory[source] * 0.36)
+        spread_target = active & (self.substrate >= 0.65) & (self.c >= 3.8)
+        self.control_memory[:, :] = np.where(
+            spread_target,
+            np.maximum(updated_memory, memory_spread),
+            updated_memory,
         )
 
     def _mitosis(self) -> None:
@@ -1239,7 +1985,120 @@ class World:
             motivation = MOTIVATIONS[(self.tick // 40 + entity.id) % len(MOTIVATIONS)]
             if motivation == "HARMONY" and entity.score > 0.78:
                 continue
-            self.apply_motivation(entity, motivation)
+            self.apply_motivation(entity, motivation, record_event=False)
+
+    def _update_local_goals(self) -> None:
+        goals: list[LocalGoal] = []
+        metrics = self.genesis_metrics()
+        if not self.worlds:
+            activity = float(np.mean(self.chunk_activity)) if self.chunk_activity.size else 0.0
+            goals.append(
+                LocalGoal(
+                    kind="genesis",
+                    title="Watch for the first self-organized formation",
+                    progress=clamp(float(metrics["viability"]) * 1.8 + activity * 0.6, 0.0, 1.0),
+                    target=f"stage {metrics['stage']}, memory {float(metrics['max_memory']):.2f}",
+                    status="watching",
+                )
+            )
+            self.goals = goals
+            return
+
+        best = max(self.worlds, key=lambda region: region.score)
+        goals.append(
+            LocalGoal(
+                kind="stabilize",
+                title=f"Stabilize formation #{best.id}",
+                progress=clamp(best.order * 0.62 + (1.0 - best.leakage) * 0.38, 0.0, 1.0),
+                target=f"O {best.order:.2f}, leak {best.leakage:.2f}",
+                anchor=(int(best.center[0]), int(best.center[1])),
+                status="stable" if best.order >= 0.70 and best.leakage <= 0.24 else "active",
+            )
+        )
+
+        leaky = max(self.worlds, key=lambda region: region.leakage)
+        if leaky.leakage >= 0.24:
+            goals.append(
+                LocalGoal(
+                    kind="leak",
+                    title=f"Reduce leakage in formation #{leaky.id}",
+                    progress=clamp(1.0 - leaky.leakage, 0.0, 1.0),
+                    target=f"leak <= 0.24, now {leaky.leakage:.2f}",
+                    anchor=(int(leaky.center[0]), int(leaky.center[1])),
+                )
+            )
+
+        if self.tick < self.genesis_entity_delay:
+            goals.append(
+                LocalGoal(
+                    kind="observe",
+                    title="Let genesis mature before entity control",
+                    progress=clamp(self.tick / max(1.0, float(self.genesis_entity_delay)), 0.0, 1.0),
+                    target=f"entity scan unlocks at tick {self.genesis_entity_delay}",
+                    status="waiting",
+                )
+            )
+        elif not self.entities:
+            active = float(np.count_nonzero(self.c >= 6.15)) / max(1, self.width * self.height)
+            goals.append(
+                LocalGoal(
+                    kind="entity",
+                    title="Coax a coherent entity from a formation",
+                    progress=clamp(active * 6.0 + float(metrics["max_memory"]) * 0.65, 0.0, 1.0),
+                    target=f"raise memory above 0.35, now {float(metrics['max_memory']):.2f}",
+                    anchor=(int(best.center[0]), int(best.center[1])),
+                )
+            )
+        else:
+            fragile = min(self.entities, key=lambda entity: entity.score)
+            goals.append(
+                LocalGoal(
+                    kind="recover",
+                    title=f"Recover entity #{fragile.id}",
+                    progress=clamp(fragile.score, 0.0, 1.0),
+                    target=(
+                        f"S {fragile.stability:.2f}, K {fragile.coherence:.2f}, "
+                        f"P {fragile.plasticity:.2f}"
+                    ),
+                    anchor=(int(fragile.center[0]), int(fragile.center[1])),
+                    status="stable" if fragile.score >= 0.72 else "active",
+                )
+            )
+            oldest = max(self.entities, key=lambda entity: entity.age)
+            goals.append(
+                LocalGoal(
+                    kind="lineage",
+                    title=f"Keep {oldest.name or f'entity #{oldest.id}'} alive",
+                    progress=clamp(oldest.age / 960.0 + max(0.0, oldest.trend) * 1.6, 0.0, 1.0),
+                    target=f"age {oldest.age} ticks, trend {oldest.trend:+.2f}",
+                    anchor=(int(oldest.center[0]), int(oldest.center[1])),
+                    status="stable" if oldest.age >= 960 and oldest.trend >= -0.03 else "active",
+                )
+            )
+            communicator = max(self.entities, key=lambda entity: len(entity.control_points))
+            if len(communicator.control_points) >= 2:
+                goals.append(
+                    LocalGoal(
+                        kind="communicate",
+                        title=f"Send a wave through entity #{communicator.id}",
+                        progress=clamp(float(len(self.waves)) / 24.0 + float(len(self.messages)) / 8.0, 0.0, 1.0),
+                        target=f"{len(communicator.control_points)} control points available",
+                        anchor=(int(communicator.center[0]), int(communicator.center[1])),
+                    )
+                )
+            if len(self.entities) >= 2:
+                goals.append(
+                    LocalGoal(
+                        kind="network",
+                        title="Build a multi-entity ecosystem",
+                        progress=clamp(len(self.entities) / 6.0 + len(self.messages) / 24.0, 0.0, 1.0),
+                        target=f"{len(self.entities)} entities, {len(self.messages)} decoded wave messages",
+                        anchor=(int(best.center[0]), int(best.center[1])),
+                        status="stable" if len(self.entities) >= 5 else "active",
+                    )
+                )
+
+        self.goals = goals[:5]
 
     def _control_coordinates(self, entity: Entity) -> list[tuple[int, int]]:
         points = [(point.x, point.y) for point in entity.control_points]

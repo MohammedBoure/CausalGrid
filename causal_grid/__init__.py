@@ -1,4 +1,4 @@
-"""Pygame implementation of the Causal Grid simulation."""
+"""Causal Grid simulation package."""
 
 __all__ = ["__version__"]
 

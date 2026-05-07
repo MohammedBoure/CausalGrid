@@ -53,7 +53,7 @@ class CausalGridApp:
         self.running = True
         self.paused = True
         self.speed_options = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 20.0, 30.0, 60.0)
-        self.speed_index = 2
+        self.speed_index = len(self.speed_options) - 1
         self.sim_accumulator = 0.0
         self.max_steps_per_frame = 4
         self.view_mode = "composite"
@@ -324,14 +324,14 @@ class CausalGridApp:
             for index, other in enumerate(self.world.entities[:18]):
                 if other is entity:
                     continue
-                self._draw_entity_outline(other, (76, 91, 104), 1, show_index=index + 1)
+                self._draw_entity_outline(other, other.accent, 1, show_index=index + 1)
 
         if entity is None:
             return
-        self._draw_entity_outline(entity, (255, 238, 128), 2, show_index=self.selected_index + 1)
+        self._draw_entity_outline(entity, entity.accent, 2, show_index=self.selected_index + 1)
 
         highlight = pygame.Surface((cell, cell), pygame.SRCALPHA)
-        highlight.fill((255, 239, 118, 34))
+        highlight.fill((*entity.accent, 34))
         for x, y in entity.cells:
             self.screen.blit(
                 highlight,
@@ -419,6 +419,11 @@ class CausalGridApp:
         y += 22
         self._text(f"tick        {self.world.tick}", x, y)
         y += 22
+        metrics = self.world.genesis_metrics()
+        self._text(f"stage       {metrics['stage']}", x, y)
+        y += 22
+        self._text(f"viability   {float(metrics['viability']) * 100.0:4.0f}%", x, y)
+        y += 22
         self._text(f"view        {self.view_mode}", x, y)
         y += 22
         self._text(f"speed       {self.speed_options[self.speed_index]:.1f} t/s", x, y)
@@ -444,10 +449,12 @@ class CausalGridApp:
             self._text("selected    none", x, y)
             return
 
-        self._text(f"selected    #{entity.id}", x, y)
+        self._text(f"selected    #{entity.id} {entity.name[:18]}", x, y)
         y += 22
-        self._text(entity.kind[:28], x, y, self.font, (247, 236, 154))
+        self._text(f"{entity.state} / {entity.kind}"[:28], x, y, self.font, (247, 236, 154))
         y += 24
+        self._text(f"age/trend   {entity.age} / {entity.trend:+.2f}", x, y)
+        y += 22
         self._text(f"cells       {entity.size}", x, y)
         y += 22
         self._text(f"points      {len(entity.control_points)}", x, y)
@@ -458,6 +465,7 @@ class CausalGridApp:
         y = self._bar(x, y, "stability", entity.stability, (252, 113, 76))
         y = self._bar(x, y, "coherence", entity.coherence, (94, 177, 255))
         y = self._bar(x, y, "plasticity", entity.plasticity, (91, 210, 165))
+        y = self._bar(x, y, "memory", entity.memory, (255, 220, 112))
         y += 14
 
         if entity.control_points:
@@ -477,6 +485,16 @@ class CausalGridApp:
             y += 14
             recent = " ".join(f"{value:02x}" for value in self.world.messages[-4:])
             self._text(f"message     {recent}", x, y, self.small_font, (190, 197, 205))
+            y += 18
+
+        if self.world.event_log:
+            event = self.world.event_log[-1]
+            y += 14
+            self._text("Last Event", x, y, self.font, (230, 232, 220))
+            y += 22
+            self._text(f"{event.tick:>5} {event.kind[:10]}", x, y, self.small_font, (190, 197, 205))
+            y += 18
+            self._text(event.title[:32], x, y, self.small_font, (190, 197, 205))
 
         if self.show_focus:
             self._draw_focus_panel(panel_x + 22, self.layout.height - 238, 276, 206, entity)

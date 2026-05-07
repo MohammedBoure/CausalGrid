@@ -6,6 +6,8 @@ goal is:
 > The world-space must begin as high disorder, then produce spaces, formations, flows,
 > entities, and control points through local laws only.
 
+For a practical play manual, see [PLAYER_GUIDE.md](PLAYER_GUIDE.md).
+
 No playable organism should be hand-authored as a finished object at startup.
 The simulation may choose a random seed and initial field distribution, but the
 recognizable structures must arise from the update rules.
@@ -537,23 +539,186 @@ the design must allow active-region optimization later.
 
 ---
 
+## Part Eleven: Playability And Study Roadmap
+
+The simulation is not enough by itself. The game becomes worth playing and
+studying only when the player can form a clear loop:
+
+1. partially understand what is happening,
+2. make an intervention,
+3. see a readable consequence,
+4. try again with a better hypothesis.
+
+The next design layer should turn the mathematical depth into learnable play
+without flattening the system.
+
+### 11.1 Local Goals
+
+The game should provide small, contextual goals instead of a single fixed win
+condition. Good goals are observable, reversible, and tied to local laws:
+
+- stabilize a formation for `300` ticks,
+- deliver a wave from one control point to another region,
+- prevent an entity from collapsing,
+- grow an entity without losing coherence,
+- discover why a formation leaks charge,
+- create a conductor between two unstable knots.
+
+These goals should not spawn artificial puzzles. They should be selected from
+real situations already present in the field.
+
+### 11.2 Causal Readability
+
+The player must be able to ask "why did this happen?" and receive local,
+inspectable evidence.
+
+Required study aids:
+
+- flow arrows showing dominant charge movement,
+- ghost trails for the last `N` ticks,
+- cell inspection explaining the strongest current factor,
+- visual marks for phase mismatch, low capacity, wave interference, and leakage,
+- before/after highlighting when an input changed a formation.
+
+The UI should avoid explaining everything at once. It should reveal the most
+important cause first, then let the player inspect deeper layers.
+
+### 11.3 Probe And History Tools
+
+The player needs scientific tools, not only control buttons.
+
+Recommended tools:
+
+- a probe mode for any cell, control point, entity, or formation,
+- history graphs for `S`, `C`, `P`, memory, wave magnitude, and flow,
+- comparison between two selected regions,
+- seed saving and replay,
+- rewind or replay of the last `500` ticks,
+- snapshots that can be named and compared.
+
+These tools make the system studyable because they turn hidden temporal patterns
+into visible evidence.
+
+### 11.4 Entity Identity
+
+Entities should not be only metrics. They should become recognizable subjects
+inside the simulation.
+
+Each entity should have:
+
+- a stable generated name,
+- a persistent color accent,
+- a readable behavioral state such as `unstable`, `recovering`, `communicating`,
+  `hungry`, `exploring`, or `dormant`,
+- a compact timeline of recent important events,
+- control points whose roles and risks are visible.
+
+The goal is not to fake personality. The goal is to expose real simulated
+tendencies in a memorable form.
+
+### 11.5 Knowledge Progression
+
+The player should not start with every analysis layer unlocked. The first
+experience should be readable, then gradually become deeper.
+
+Suggested progression:
+
+- Level 1: composite view, pause, step, simple perturbation,
+- Level 2: charge and capacity views,
+- Level 3: phase, waves, and control point roles,
+- Level 4: memory, recurrence, leakage, and flow diagnostics,
+- Level 5: replay, comparison, and hypothesis testing tools.
+
+Unlocking should mean gaining a better instrument of understanding, not gaining
+an arbitrary power.
+
+### 11.6 Meaningful Tradeoffs
+
+Every intervention should have a cost or risk. Otherwise the simulation becomes
+a panel of buttons instead of a game.
+
+Examples:
+
+- accelerate can grow an entity but reduce stability,
+- decelerate can protect coherence but slow adaptation,
+- balance can save a structure but reduce plasticity,
+- emit wave can communicate or create destructive interference,
+- rotate phase can open a conductor or break synchronization,
+- adding charge can wake space but also increase leakage.
+
+The UI should show expected risk in simple terms before the player applies a
+strong action.
+
+### 11.7 Success Signals
+
+The game needs readable moments of success. These should be visual and
+measurable:
+
+- a formation stabilized,
+- a new attractor formed,
+- a conductor opened,
+- a wave reached a target,
+- a control point became reliable,
+- an entity recovered from instability,
+- coherence improved after the player's intervention.
+
+These moments are important because they tell the player: "your hypothesis had
+an effect."
+
+### 11.8 Immediate Priority
+
+The next implementation pass should focus on this order:
+
+1. local goals generated from current world state,
+2. probe tool with history graphs,
+3. flow arrows and causal overlays,
+4. clearer control point roles and expected risks,
+5. replay/snapshot support,
+6. entity identity and event timelines.
+
+This order keeps the core simulation intact while making the experience more
+playable and more worth studying.
+
+The Python implementation now covers most of this first playability pass:
+local goals, probe history, flow arrows, risk hints, stable entity identity,
+event timelines, and explicit stage/viability readouts. Replay, named
+snapshots, and deeper comparison tools remain future work.
+
+---
+
 ## Implementation Status
 
 The current implementation already contains:
 - PySide command interface,
 - Pygame fallback,
 - conservation-preserving local flow,
-- chaotic genesis with no prebuilt entities,
+- chaotic genesis with no prebuilt formations, entities, memory, or control points,
+- order/entity scoring that uses charge, capacity, phase, and emergent memory,
 - substrate/terrain capacity so empty space does not recover into chaos,
 - 16x16 chunk activity and sleeping chunks for large isolated spaces,
+- cell-level active masks inside chunks so chunk borders do not become visual simulation blocks,
+- deterministic ambient offscreen evolution so neighboring regions can look as if history happened there,
 - continuous semi-infinite streaming from global chunk coordinates,
 - persistent visited chunks while the session is running,
 - a continuous global substrate field with ridges, basins, reefs, storms, scars, and knots,
 - formation detection before entity detection,
 - entities and control points,
+- persistent generated entity identities with name, color accent, age, state, trend, and best score,
 - control point selection,
+- generated local goals, including lineage and multi-entity ecosystem goals,
+- genesis-stage and viability readouts,
+- event log for stage changes, formations, memory thresholds, entities, and player interventions,
+- probe mode with cell diagnostics and history traces,
+- flow-arrow overlay for causal readability,
+- control point role and risk hints,
+- optional emergence-memory glow, kept off by default so the composite view stays close to the raw charge/capacity/phase field,
 - zoom, pan, and minimap,
+- zoom-out active-window frame showing the simulated window inside the larger ambient world,
 - zoomed-out world-space preview with LOD aggregation, so dense cells collapse into stable far-view squares,
+- configurable active-window size through `CAUSAL_GRID_WIDTH`, `CAUSAL_GRID_HEIGHT`, and `CAUSAL_GRID_CHUNK_SIZE`,
+- server-ready multiplayer session orchestration in `causal_grid.multiplayer`, with global player positions, tiled active windows, shared chunk persistence, command routing, and snapshots,
+- JSON-friendly agent control plane in `causal_grid.agent_control`, exposing stable `control_id` handles for player position, formations, entities, entity control points, goals, probes, and interventions,
+- Gemini integration seam in `causal_grid.ai.gemini_adapter`, including an in-app HTTP transport path while still allowing custom SDK/server transports,
 - benchmarks and smoke checks.
 
 The simulation now runs as a sliding active window inside a much larger
@@ -563,11 +728,19 @@ entering the window are restored from cache or generated from the global seed.
 The player moves through one continuous map instead of choosing discrete regions.
 
 The substrate is generated from global coordinates, not from independent chunk
-rules. Chunks are only computational cells for caching and sleeping; ridges,
-basins, proto-formations, internal veins, pockets, scars, storms, and energetic
-knots can cross chunk borders. These knots are not finished entities. Formations
-are detected first; entities and stable control points can appear only after the
-genesis delay and subsequent local organization.
+rules. Chunks are only computational cells for caching and sleeping. The initial
+field is high-disorder charge/capacity/phase noise over a latent substrate, and
+it deliberately starts with no detected formations or entities. Formations are
+detected only after recurring local patterns create enough memory and boundary
+stability; entities and stable control points can appear only after formations,
+the genesis delay, and subsequent local organization.
+
+Chunk boundaries are not intended to be visible in the simulation. The current
+implementation keeps chunks for cache bookkeeping, but flow, memory, and active
+simulation masks are expanded at cell resolution. When the camera streams into
+an unseen region, the region is generated from global coordinates and aged by a
+deterministic ambient-history estimate based on world time, so surrounding areas
+can contain traces of events instead of appearing newly born only when viewed.
 
 ### Run
 
@@ -588,6 +761,160 @@ python -m causal_grid.smoke
 python -m causal_grid.benchmark
 ```
 
+### Larger Active Window
+
+The default active simulation window is `192x128` cells. For larger entities or
+heavier local experiments, use the in-app `Session` tab and change `Width`,
+`Height`, and `Seed`, then press `Apply Space`.
+
+Environment variables still work for startup defaults:
+
+```bash
+CAUSAL_GRID_WIDTH=384 CAUSAL_GRID_HEIGHT=256 python main.py
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:CAUSAL_GRID_WIDTH = "384"
+$env:CAUSAL_GRID_HEIGHT = "256"
+python main.py
+```
+
+The cost grows roughly with active cells, so doubling width and height is about
+four times more cell work per tick. The chunk size can also be changed with
+`CAUSAL_GRID_CHUNK_SIZE`, but `16` is the safest default.
+
+### Multiplayer Session Smoke Check
+
+The multiplayer layer is intentionally headless for now. It does not open a
+network port yet; it prepares the simulation for a future server or AI-control
+layer:
+
+```bash
+python -m causal_grid.multiplayer_smoke
+```
+
+The core API is in [causal_grid/multiplayer.py](causal_grid/multiplayer.py). It
+supports multiple players or agents at global coordinates, assigns them to
+non-overlapping active simulation windows, routes commands such as `pulse`,
+`wave`, `accelerate`, `decelerate`, `phase`, `balance`, `motivation`, and
+`probe`, and produces JSON-ready snapshots that a later WebSocket or AI layer
+can wrap.
+
+### Programmatic Agent Controls And Gemini Seam
+
+The normal way to add and manage AI players from the running program is the
+in-app `Session` tab:
+
+- set an AI name and global `X/Y`,
+- choose `Local` or `Gemini`,
+- for `Gemini`, paste the API key, model name, and goal in the same form,
+- press `Add AI`,
+- select an AI row and press `View` to inspect its active simulation window,
+- press `Step AI` for one internal decision,
+- enable `Auto AI` to let internal agents act while the simulation runs. Gemini
+  players use a local fallback during auto mode by default, so API quota is not
+  spent every few ticks. Put `"auto_remote": true` in `ai_players.local.json`
+  only if you intentionally want remote Gemini calls during auto mode,
+- open `AI Monitor` to inspect each decision, target, reason, result, nearby
+  events, observation summary, and raw model output when available,
+- every AI decision is also written to `analysis_outputs/ai_monitor_last.txt`,
+  with an append-only JSONL log at `analysis_outputs/ai_monitor_log.jsonl`,
+- the in-app `AI Monitor` keeps only recent decisions in memory and lets you
+  filter visible rows, while the full long-run history stays in the JSONL log,
+- change `Width`, `Height`, and `Seed` in `Runtime Space`, then press
+  `Apply Space` to recreate the runtime from inside the app.
+- predefined AIs can also be loaded from `ai_players.local.json` in the project
+  root. This file is ignored by git and may contain local API keys. Press
+  `Load AI File` in `Session` after editing it.
+
+Example `ai_players.local.json` shape:
+
+```json
+{
+  "ais": [
+    {
+      "id": "gemini-1",
+      "name": "Gemini Player 1",
+      "provider": "Gemini",
+      "model": "gemini-2.5-flash",
+      "api_key": "YOUR_LOCAL_KEY",
+      "goal": "Study the world and protect stable entities.",
+      "auto_remote": false,
+      "remote_interval_seconds": 300,
+      "x": 96,
+      "y": 64
+    }
+  ]
+}
+```
+
+The code-level API remains available for servers and model providers.
+
+What an AI means here: an AI is a full player record in the same session as the
+human. It has a global position, an active simulation window, a goal, and a list
+of `control_id` handles for visible/selectable objects. It does not get special
+physics powers; it chooses actions from the same action set exposed to players
+and tools.
+
+For fast bots, prefer `provider: "Local"`. The local utility bot needs no API
+key, has no quota, and chooses from the same control handles using goals,
+entity state, control-point risk, and recent world state. Gemini is best kept
+for occasional language-heavy decisions through `Step AI`. The local bot can
+also issue `push` actions on entities, so it can physically nudge organisms
+toward goal anchors instead of only probing, balancing, or sending waves.
+
+API keys entered in the `Session` tab are kept in memory for the running
+process. They are not written to project files by the current implementation.
+
+For AI players, use the provider-neutral control plane:
+
+```python
+from causal_grid.agent_control import AgentControlPlane
+from causal_grid.multiplayer import MultiplayerSession
+
+session = MultiplayerSession(seed=0)
+session.add_player("ai-1", "Gemini Candidate", 32, 32)
+control = AgentControlPlane(session)
+
+observation = control.observe("ai-1")
+result = control.act("ai-1", {
+    "kind": "probe",
+    "control_id": observation["controls"][0]["id"],
+})
+```
+
+The observation contains stable `control_id` handles such as:
+
+- `player:ai-1`
+- `formation:4`
+- `entity:3`
+- `cp:3:0`
+- `goal:0:stabilize`
+- `cell:120:88`
+
+The Gemini-specific integration point is
+[causal_grid/ai/gemini_adapter.py](causal_grid/ai/gemini_adapter.py). It builds
+a Gemini-ready request containing the observation and action schema, parses one
+JSON action from the model, and applies it through `AgentControlPlane`. The UI
+can use the built-in HTTP transport when a Gemini API key is entered in
+`Session`; custom SDK or server transports can still be added by implementing
+`GeminiTransport`.
+
+Smoke check:
+
+```bash
+python -m causal_grid.agent_smoke
+```
+
+Independent Gemini connectivity check, using the first Gemini entry in
+`ai_players.local.json` without printing the API key:
+
+```bash
+python -m causal_grid.gemini_smoke
+```
+
 ### Current Controls
 
 - `Space`: pause or resume
@@ -601,10 +928,18 @@ python -m causal_grid.benchmark
 - `F9` or `Panel`: show or hide the side panel for a larger map
 - `Shortcuts` button: open the keyboard/mouse shortcuts dialog
 - `L`: show or hide labels
+- `P` or `Probe`: toggle probe mode
+- `Alt` + left click: inspect a cell without perturbing it
+- `X` or `Flows`: show or hide flow arrows
+- `G` or `Glow`: show or hide the optional emergence-memory glow in composite view
 - `+`/`-`: change simulation speed in ticks/second
 - Mouse wheel or `Ctrl` + `+`/`-`: zoom in or out
 - Middle-drag or `Shift` + left-drag: pan the camera
 - `Ctrl+0`: reset the camera to the active space view
+- UI text labels are selectable with the mouse; table rows/cells can be copied
+  with `Ctrl+C`.
+- Gemini AI calls run in a background Qt thread, so the interface should remain
+  responsive while the model is answering.
 - `H` or `Focus`: center and zoom on the selected entity or formation
 - World-space map click or drag: move the camera through the active window
 - Arrow keys: direct push on the selected entity

@@ -27,18 +27,25 @@ class Entity:
     id: int
     cells: list[Coordinate]
     cell_set: set[Coordinate] = field(repr=False)
+    name: str = ""
+    state: str = "emerging"
+    accent: tuple[int, int, int] = (255, 238, 128)
     center: tuple[float, float] = (0.0, 0.0)
     size: int = 0
     stability: float = 0.0
     coherence: float = 0.0
     plasticity: float = 0.0
+    memory: float = 0.0
+    age: int = 0
+    trend: float = 0.0
+    best_score: float = 0.0
     conscious: bool = False
     kind: str = "Dormant"
     control_points: list[ControlPoint] = field(default_factory=list)
 
     @property
     def score(self) -> float:
-        return (self.stability + self.coherence + self.plasticity) / 3.0
+        return (self.stability + self.coherence + self.plasticity + self.memory) / 4.0
 
     def contains(self, x: int, y: int) -> bool:
         return (x, y) in self.cell_set
@@ -49,15 +56,21 @@ def detect_entities(
     capacities: list[list[float]],
     phases: list[list[int]],
     phase_count: int,
+    control_memory: list[list[float]] | np.ndarray | None = None,
     min_size: int = 5,
 ) -> list[Entity]:
     charge_array = np.asarray(charges)
     capacity_array = np.asarray(capacities)
     phase_array = np.asarray(phases)
+    memory_array = np.zeros_like(capacity_array, dtype=np.float64)
+    if control_memory is not None:
+        memory_array = np.asarray(control_memory, dtype=np.float64)
     height, width = charge_array.shape
     seen = np.zeros((height, width), dtype=np.bool_)
-    candidate_mask = (capacity_array >= 6.15) & (
-        (np.abs(charge_array) >= 0.12) | (capacity_array >= 7.35)
+    candidate_mask = (
+        (capacity_array >= 5.55)
+        & ((np.abs(charge_array) >= 0.10) | (capacity_array >= 6.65) | (memory_array >= 0.18))
+        & ((memory_array >= 0.10) | ((capacity_array >= 7.25) & (memory_array >= 0.05)))
     )
     entities: list[Entity] = []
     next_id = 1
@@ -93,6 +106,7 @@ def detect_entities(
                 charge_array,
                 capacity_array,
                 phase_array,
+                memory_array,
                 phase_count,
             )
             entities.append(entity)
@@ -108,6 +122,7 @@ def _score_entity(
     charges: np.ndarray,
     capacities: np.ndarray,
     phases: np.ndarray,
+    control_memory: np.ndarray,
     phase_count: int,
 ) -> Entity:
     size = len(cells)
@@ -116,6 +131,7 @@ def _score_entity(
     charge_values = charges[ys, xs]
     capacity_values = capacities[ys, xs]
     phase_values = phases[ys, xs] % phase_count
+    memory_values = control_memory[ys, xs]
     max_abs_charge = max(float(np.max(np.abs(charge_values))), 0.001)
     max_capacity = max(float(np.max(capacity_values)), 0.001)
 
@@ -126,12 +142,13 @@ def _score_entity(
 
     angles = 2.0 * pi * phase_values / phase_count
     coherence = float(clamp(np.hypot(np.mean(np.cos(angles)), np.mean(np.sin(angles))), 0.0, 1.0))
-    plasticity = float(np.count_nonzero(capacity_values > 7.0) / size)
-    conscious = stability > 0.6 and coherence > 0.7 and plasticity > 0.4
-    kind = _classify(size, stability, coherence, plasticity, conscious)
+    plasticity = float(np.count_nonzero(capacity_values > 6.2) / size)
+    memory = float(clamp(np.mean(memory_values) * 1.35, 0.0, 1.0))
+    conscious = stability > 0.6 and coherence > 0.7 and plasticity > 0.4 and memory > 0.35
+    kind = _classify(size, stability, coherence, plasticity, memory, conscious)
     cx = float(np.mean(xs))
     cy = float(np.mean(ys))
-    control_points = _find_control_points(cells, charges, capacities, phases, cx, cy, phase_count)
+    control_points = _find_control_points(cells, charges, capacities, phases, control_memory, cx, cy, phase_count)
 
     return Entity(
         id=entity_id,
@@ -142,6 +159,7 @@ def _score_entity(
         stability=stability,
         coherence=coherence,
         plasticity=plasticity,
+        memory=memory,
         conscious=conscious,
         kind=kind,
         control_points=control_points,
@@ -153,11 +171,12 @@ def _classify(
     stability: float,
     coherence: float,
     plasticity: float,
+    memory: float,
     conscious: bool,
 ) -> str:
-    if size >= 40 and stability > 0.85 and coherence > 0.85 and plasticity > 0.65:
+    if size >= 40 and stability > 0.85 and coherence > 0.85 and plasticity > 0.65 and memory > 0.55:
         return "Complex Consciousness"
-    if size >= 15 and stability > 0.75 and coherence > 0.75 and plasticity > 0.5:
+    if size >= 15 and stability > 0.75 and coherence > 0.75 and plasticity > 0.5 and memory > 0.40:
         return "Distributed Awareness"
     if conscious:
         return "Simple Awareness"
@@ -173,6 +192,7 @@ def _find_control_points(
     charges: np.ndarray,
     capacities: np.ndarray,
     phases: np.ndarray,
+    control_memory: np.ndarray,
     cx: float,
     cy: float,
     phase_count: int,
@@ -182,7 +202,8 @@ def _find_control_points(
 
     for x, y in cells:
         capacity = capacities[y][x]
-        if capacity < 8.0:
+        memory = control_memory[y][x]
+        if capacity < 6.25 or memory < 0.08:
             continue
         neighbor_count = 0
         for dx, dy in MOORE_NEIGHBORS:
@@ -192,7 +213,7 @@ def _find_control_points(
         center_distance = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
         charge_bias = min(abs(charges[y][x]) / 3.0, 1.0)
         phase_bias = 1.0 - ((phases[y][x] % phase_count) / phase_count)
-        score = capacity + edge_score * 2.0 + charge_bias + phase_bias
+        score = capacity + edge_score * 2.0 + charge_bias + phase_bias + memory * 5.0
         kind = "relay"
         if edge_score > 0.35:
             kind = "sensor"

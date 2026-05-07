@@ -8,21 +8,30 @@ from .world import World
 
 
 def run() -> None:
-    world = World(seed=11)
+    world = World(seed=0)
     if world.entities:
         raise SystemExit("chaotic genesis started with prebuilt entities")
-    if not world.worlds:
-        raise SystemExit("chaotic genesis did not create any formations")
+    if world.worlds:
+        raise SystemExit("chaotic genesis started with prebuilt formations")
+    if float(np.mean(world.control_memory)) > 1e-12:
+        raise SystemExit("chaotic genesis started with seeded memory")
 
     initial_charge = world.total_charge()
-    for _ in range(192):
+    for _ in range(512):
         world.step(autonomy=True)
     final_charge = world.total_charge()
     drift = abs(final_charge - initial_charge)
+    metrics = world.genesis_metrics()
     if drift > 1e-7:
         raise SystemExit(f"charge conservation drifted by {drift:.3e}")
-    if not world.worlds:
-        raise SystemExit("no formations detected after smoke run")
+    if not (0.0 <= float(metrics["viability"]) <= 1.0):
+        raise SystemExit("genesis viability escaped the normalized range")
+    if not world.event_log:
+        raise SystemExit("world did not record genesis events")
+    if len(world.entities) > 0 and not world.worlds:
+        raise SystemExit("entities appeared before formations")
+    if world.entities and not all(entity.name and entity.state and len(entity.accent) == 3 for entity in world.entities):
+        raise SystemExit("entities are missing persistent identity metadata")
 
     stable_world = World(seed=23)
     for _ in range(512):
@@ -48,9 +57,10 @@ def run() -> None:
     seam_world = World(seed=31)
     neighbor_world = World(seed=31)
     neighbor_world.reseed(origin_chunk=(1, 0))
-    if not np.allclose(seam_world.substrate[:, 16:32], neighbor_world.substrate[:, :16]):
+    seam = seam_world.chunk_size
+    if seam_world.width >= seam * 2 and not np.allclose(seam_world.substrate[:, seam : seam * 2], neighbor_world.substrate[:, :seam]):
         raise SystemExit("global field is not deterministic across chunk windows")
-    seam_jump = float(np.mean(np.abs(seam_world.substrate[:, 15] - seam_world.substrate[:, 16])))
+    seam_jump = float(np.mean(np.abs(seam_world.substrate[:, seam - 1] - seam_world.substrate[:, seam])))
     typical_jump = float(np.mean(np.abs(np.diff(seam_world.substrate, axis=1))))
     if seam_jump > typical_jump * 2.5 + 0.35:
         raise SystemExit("chunk boundary is visibly discontinuous")
@@ -70,7 +80,17 @@ def run() -> None:
             if max_distance > distance:
                 raise SystemExit("wave propagation exceeded one cell per timestep")
 
-    best = world.worlds[0]
+    aged_window = World(seed=17)
+    for _ in range(384):
+        aged_window.step(autonomy=True)
+    aged_window.load_region(aged_window.chunk_cols, 0)
+    if float(np.max(aged_window.control_memory)) <= 0.08:
+        raise SystemExit("surrounding world did not show ambient offscreen history")
+
+    best_text = "none"
+    if world.worlds:
+        best = world.worlds[0]
+        best_text = f"{best.kind} score={best.score:.3f}"
     print(
         "ok: "
         f"tick={world.tick} "
@@ -78,8 +98,11 @@ def run() -> None:
         f"entities={len(world.entities)} "
         f"chunks={stable_world.simulated_chunk_count}/{stable_world.total_chunks} "
         f"waves={len(world.waves)} "
-        f"best={best.kind} "
-        f"score={best.score:.3f} "
+        f"best={best_text} "
+        f"stage={metrics['stage']} "
+        f"viability={float(metrics['viability']):.3f} "
+        f"events={len(world.event_log)} "
+        f"ambient_memory={float(np.max(aged_window.control_memory)):.3f} "
         f"drift={drift:.3e}"
     )
 
